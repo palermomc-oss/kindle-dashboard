@@ -6,12 +6,17 @@ Uso:
     python generate.py --demo          # datos de ejemplo (sin internet)
 Salida: public/dashboard.png
 """
+import email
+import imaplib
 import json
 import math
 import os
+import re
 import sys
 import urllib.request
 from datetime import datetime, timedelta
+from email.header import decode_header, make_header
+from email.utils import parsedate_to_datetime, parseaddr
 from zoneinfo import ZoneInfo
 
 from PIL import Image, ImageDraw, ImageFont
@@ -25,7 +30,9 @@ TZ = ZoneInfo("America/Mexico_City")
 ANCHO, ALTO = 600, 800
 MARGEN = 36
 DESFASE_DIA = 0                   # solo para pruebas (--dia N)
-SALIDA = os.path.join(os.path.dirname(__file__), "public", "dashboard.png")
+# El nombre de la imagen viene de un secreto de GitHub (link imposible de adivinar)
+SALIDA = os.path.join(os.path.dirname(__file__), "public",
+                      os.environ.get("IMAGEN", "").strip() or "dashboard.png")
 FUENTES = os.path.join(os.path.dirname(__file__), "fonts")
 
 NEGRO, GRIS, GRIS_CLARO, BLANCO = 0, 85, 170, 255
@@ -137,6 +144,96 @@ def pico_restante(aire, ahora):
         if mejor[0] is None or v > mejor[0]:
             mejor = (v, int(t[11:13]))
     return mejor
+
+
+# ---------------------------------------------------------------- anotaciones (Gmail)
+def _texto_plano(msg):
+    """Primer bloque de texto plano del correo, sin respuestas citadas ni firmas."""
+    cuerpo = ""
+    partes = msg.walk() if msg.is_multipart() else [msg]
+    for parte in partes:
+        if parte.get_content_type() == "text/plain" and not parte.get_filename():
+            try:
+                cuerpo = parte.get_payload(decode=True).decode(parte.get_content_charset() or "utf-8", "replace")
+            except Exception:
+                cuerpo = ""
+            break
+    lineas = []
+    for l in cuerpo.splitlines():
+        l = l.strip()
+        if l.startswith(">") or l in ("--", "-- ") or re.match(r"^(Enviado desde|Sent from|El .* escribió:|On .* wrote:)", l):
+            break
+        if l:
+            lineas.append(l)
+    return " ".join(lineas)
+
+
+def leer_notas(ahora):
+    """Lee la bandeja de entrada del Gmail de anotaciones (solo lectura).
+
+    Cada correo en la bandeja = una anotación. Para borrarla, se archiva o elimina el correo.
+    Devuelve (lista de notas, error). Nunca imprime el contenido (los logs de GitHub son públicos).
+    """
+    usuario = os.environ.get("GMAIL_USER", "").strip()
+    clave = os.environ.get("GMAIL_APP_PASSWORD", "").replace(" ", "").strip()
+    permitidos = {a.strip().lower() for a in os.environ.get("REMITENTES", "").split(",") if a.strip()}
+    if not usuario or not clave:
+        return None, None  # todavía sin configurar
+    notas = []
+    try:
+        imap = imaplib.IMAP4_SSL("imap.gmail.com", timeout=30)
+        imap.login(usuario, clave)
+        imap.select("INBOX", readonly=True)
+        _, datos = imap.search(None, "ALL")
+        ids = datos[0].split()[-20:]
+        for i in reversed(ids):
+            _, partes = imap.fetch(i, "(BODY.PEEK[])")
+            msg = email.message_from_bytes(partes[0][1])
+            remitente = parseaddr(msg.get("From", ""))[1].lower()
+            if permitidos and remitente not in permitidos:
+                continue
+            asunto = str(make_header(decode_header(msg.get("Subject", "") or ""))).strip()
+            cuerpo = _texto_plano(msg)
+            if asunto.lower().startswith(("re:", "fwd:", "rv:", "fw:")):
+                asunto = asunto.split(":", 1)[1].strip()
+            titulo, detalle = (asunto, cuerpo) if asunto else (cuerpo, "")
+            if not titulo:
+                continue
+            try:
+                fecha = parsedate_to_datetime(msg.get("Date")).astimezone(TZ)
+            except Exception:
+                fecha = None
+            notas.append({"titulo": titulo[:120], "detalle": detalle[:160], "fecha": fecha})
+        imap.logout()
+        return notas, None
+    except Exception as e:
+        print("No se pudo leer el correo:", type(e).__name__, file=sys.stderr)
+        return None, "No pude leer el correo de anotaciones"
+
+
+def notas_demo(ahora):
+    return [
+        {"titulo": "Comprar leche y pan", "detalle": "", "fecha": ahora - timedelta(hours=2)},
+        {"titulo": "Pagar la luz antes del 10", "detalle": "CFE · referencia en el correo de noviembre",
+         "fecha": ahora - timedelta(days=1)},
+        {"titulo": "Llamar al dentista para confirmar la cita del martes", "detalle": "",
+         "fecha": ahora - timedelta(days=2)},
+        {"titulo": "Sacar la basura reciclable", "detalle": "Pasan el miércoles temprano",
+         "fecha": ahora - timedelta(days=3)},
+    ]
+
+
+def cuando(fecha, ahora):
+    if not fecha:
+        return ""
+    dias = (ahora.date() - fecha.date()).days
+    if dias <= 0:
+        return "hoy"
+    if dias == 1:
+        return "ayer"
+    if dias < 7:
+        return DIAS_CORTOS[fecha.weekday()].lower()
+    return f"{fecha.day}/{fecha.month}"
 
 
 def clima_demo(hoy):
@@ -265,21 +362,97 @@ def dibujar_aire(d, aire, ahora, y, util):
     return y + alto + 6
 
 
+# ---------------------------------------------------------------- anotaciones (dibujo)
+def recortar(d, texto, fnt, ancho_max):
+    """Una sola línea; si no entra, la corta con «…»."""
+    if d.textlength(texto, font=fnt) <= ancho_max:
+        return texto
+    while texto and d.textlength(texto + "…", font=fnt) > ancho_max:
+        texto = texto[:-1]
+    return texto.rstrip() + "…"
+
+
+def dibujar_notas(d, notas, ahora, y, fondo, util):
+    d.text((MARGEN, y), "ANOTACIONES", font=fuente("Bold", 22), fill=GRIS)
+    y += 32
+    f_tit, f_det, f_cuando = fuente("Bold", 27), fuente("Regular", 21), fuente("Regular", 18)
+    sangria = 26
+    ancho_txt = util - sangria - 54
+    mostradas = 0
+    for i, n in enumerate(notas):
+        alto = 34 + (25 if n["detalle"] else 0) + 6
+        reserva = 26 if i < len(notas) - 1 else 0
+        if y + alto + reserva > fondo and mostradas:
+            break
+        d.ellipse([MARGEN + 4, y + 12, MARGEN + 14, y + 22], fill=NEGRO)
+        c = cuando(n["fecha"], ahora)
+        if c:
+            d.text((ANCHO - MARGEN - d.textlength(c, font=f_cuando), y + 8), c, font=f_cuando, fill=GRIS)
+        d.text((MARGEN + sangria, y), recortar(d, n["titulo"], f_tit, ancho_txt), font=f_tit, fill=NEGRO)
+        y += 34
+        if n["detalle"]:
+            d.text((MARGEN + sangria, y), recortar(d, n["detalle"], f_det, ancho_txt), font=f_det, fill=GRIS)
+            y += 25
+        y += 6
+        mostradas += 1
+    faltan = len(notas) - mostradas
+    if faltan > 0:
+        d.text((MARGEN + sangria, y), f"+ {faltan} más en el correo", font=fuente("Medium", 20), fill=GRIS)
+        y += 26
+    return y
+
+
+def dibujar_contenido_del_dia(d, ahora, y, fondo, util):
+    n_dia = ahora.date().toordinal() + DESFASE_DIA
+    titulo, principal, secundario = contenido_del_dia(n_dia)
+    d.text((MARGEN, y), titulo.upper(), font=fuente("Bold", 22), fill=GRIS)
+    y += 34
+    espacio = fondo - y
+    estilo = {"Palabra en italiano": ("Black", [56, 48, 42, 36]),
+              "Frase del día": ("Italic", [38, 34, 31, 28, 25, 22]),
+              }.get(titulo, ("Medium", [36, 33, 30, 27, 24, 22]))
+    for t in estilo[1]:
+        f_p = fuente(estilo[0], t)
+        lin_p = envolver(d, principal, f_p, util)
+        alto = len(lin_p) * t * 1.25
+        f_s, lin_s = None, []
+        if secundario:
+            t_s = max(20, min(26, int(t * .72)))
+            f_s = fuente("Regular", t_s)
+            lin_s = envolver(d, secundario, f_s, util)
+            alto += 8 + len(lin_s) * t_s * 1.3
+        if alto <= espacio:
+            break
+    for l in lin_p:
+        d.text((MARGEN, y), l, font=f_p, fill=NEGRO)
+        y += f_p.size * 1.25
+    if lin_s:
+        y += 8
+        for l in lin_s:
+            d.text((MARGEN, y), l, font=f_s, fill=GRIS)
+            y += f_s.size * 1.3
+
+
 # ---------------------------------------------------------------- dibujo
-def dibujar(clima, ahora, aire=None):
+def dibujar(clima, ahora, aire=None, notas=None, error_notas=None):
     img = Image.new("L", (ANCHO, ALTO), BLANCO)
     d = ImageDraw.Draw(img)
     util = ANCHO - 2 * MARGEN
     y = 22
 
-    # --- fecha
-    d.text((MARGEN, y), DIAS[ahora.weekday()], font=fuente("Black", 68), fill=NEGRO)
-    y += 80
-    d.text((MARGEN, y), f"{ahora.day} de {MESES[ahora.month - 1]}", font=fuente("Medium", 38), fill=GRIS)
-    act = f"act. {ahora:%H:%M}"
-    f_act = fuente("Regular", 20)
-    d.text((ANCHO - MARGEN - d.textlength(act, font=f_act), y + 14), act, font=f_act, fill=GRIS)
-    y += 54
+    # --- día y fecha en una sola línea (se achica si no entra)
+    dia_txt = DIAS[ahora.weekday()]
+    fecha_txt = f"{ahora.day} de {MESES[ahora.month - 1]}"
+    for t_dia in (60, 56, 52, 48, 44):
+        f_dia, f_fecha = fuente("Black", t_dia), fuente("Medium", int(t_dia * .55))
+        w_dia = d.textlength(dia_txt, font=f_dia)
+        if w_dia + 16 + d.textlength(fecha_txt, font=f_fecha) <= util:
+            break
+    d.text((MARGEN, y), dia_txt, font=f_dia, fill=NEGRO)
+    base = y + f_dia.getbbox(dia_txt)[3]          # línea de base del día
+    alto_fecha = f_fecha.getbbox(fecha_txt)[3]
+    d.text((MARGEN + w_dia + 16, base - alto_fecha), fecha_txt, font=f_fecha, fill=GRIS)
+    y = base + 14
     d.line([MARGEN, y, ANCHO - MARGEN, y], fill=NEGRO, width=3)
     y += 16
 
@@ -305,63 +478,54 @@ def dibujar(clima, ahora, aire=None):
         # --- calidad del aire (Polanco)
         y = dibujar_aire(d, aire, ahora, y, util)
 
-        # --- próximos 3 días
+        # --- próximos 3 días (compacto: día + icono chico, temperaturas debajo)
         col = util / 3
+        f_d, f_mm, f_ll = fuente("Bold", 26), fuente("Medium", 24), fuente("Regular", 19)
         for i in range(1, 4):
-            cx = MARGEN + col * (i - 1) + col / 2
+            x0 = MARGEN + col * (i - 1)
             fecha = datetime.strptime(dia["time"][i], "%Y-%m-%d")
             nombre = DIAS_CORTOS[fecha.weekday()]
-            f_d = fuente("Bold", 30)
-            d.text((cx - d.textlength(nombre, font=f_d) / 2, y), nombre, font=f_d, fill=NEGRO)
             _, tipo_i = CODIGOS.get(dia["weather_code"][i], ("", "nube"))
-            icono(d, tipo_i, cx, y + 70, 30)
+            w_n = d.textlength(nombre, font=f_d)
+            bloque = w_n + 10 + 40
+            xi = x0 + (col - bloque) / 2
+            d.text((xi, y), nombre, font=f_d, fill=NEGRO)
+            icono(d, tipo_i, xi + w_n + 10 + 20, y + 16, 19)
             mm = f"{round(dia['temperature_2m_max'][i])}° / {round(dia['temperature_2m_min'][i])}°"
-            f_mm = fuente("Medium", 28)
-            d.text((cx - d.textlength(mm, font=f_mm) / 2, y + 106), mm, font=f_mm, fill=NEGRO)
             p = dia["precipitation_probability_max"][i]
             if p:
-                ll = f"lluvia {p}%"
-                f_ll = fuente("Regular", 22)
-                d.text((cx - d.textlength(ll, font=f_ll) / 2, y + 140), ll, font=f_ll, fill=GRIS)
-        y += 172
+                mm += f"  {p}%"
+            # temperaturas en negro; % de lluvia en gris al lado
+            base = mm.split("  ")[0]
+            w_total = d.textlength(base, font=f_mm) + (d.textlength(f"  {p}%", font=f_ll) if p else 0)
+            xt = x0 + (col - w_total) / 2
+            d.text((xt, y + 38), base, font=f_mm, fill=NEGRO)
+            if p:
+                d.text((xt + d.textlength(base, font=f_mm), y + 43), f"  {p}%", font=f_ll, fill=GRIS)
+        y += 78
     else:
         d.text((MARGEN, y + 40), "Sin datos del clima por ahora", font=fuente("Medium", 30), fill=GRIS)
         y += 200
         y = dibujar_aire(d, aire, ahora, y, util)
-        y += 170
+        y += 78
 
     d.line([MARGEN, y, ANCHO - MARGEN, y], fill=NEGRO, width=3)
     y += 20
 
-    # --- frase / palabra / dato del día
-    n_dia = ahora.date().toordinal() + DESFASE_DIA
-    titulo, principal, secundario = contenido_del_dia(n_dia)
-    d.text((MARGEN, y), titulo.upper(), font=fuente("Bold", 22), fill=GRIS)
-    y += 34
-    espacio = ALTO - 14 - y
-    estilo = {"Palabra en italiano": ("Black", [56, 48, 42, 36]),
-              "Frase del día": ("Italic", [38, 34, 31, 28, 25, 22]),
-              }.get(titulo, ("Medium", [36, 33, 30, 27, 24, 22]))
-    for t in estilo[1]:
-        f_p = fuente(estilo[0], t)
-        lin_p = envolver(d, principal, f_p, util)
-        alto = len(lin_p) * t * 1.25
-        f_s, lin_s = None, []
-        if secundario:
-            t_s = max(20, min(26, int(t * .72)))
-            f_s = fuente("Regular", t_s)
-            lin_s = envolver(d, secundario, f_s, util)
-            alto += 8 + len(lin_s) * t_s * 1.3
-        if alto <= espacio:
-            break
-    for l in lin_p:
-        d.text((MARGEN, y), l, font=f_p, fill=NEGRO)
-        y += f_p.size * 1.25
-    if lin_s:
-        y += 8
-        for l in lin_s:
-            d.text((MARGEN, y), l, font=f_s, fill=GRIS)
-            y += f_s.size * 1.3
+    # --- anotaciones del correo (o, si no hay, la frase/palabra/dato del día)
+    fondo = ALTO - 30
+    if notas:
+        y = dibujar_notas(d, notas, ahora, y, fondo, util)
+    else:
+        if error_notas:
+            f_e = fuente("Regular", 18)
+            d.text((MARGEN, fondo + 6), error_notas, font=f_e, fill=GRIS)
+        dibujar_contenido_del_dia(d, ahora, y, fondo, util)
+
+    # --- pie: hora de actualización
+    act = f"act. {ahora:%H:%M}"
+    f_act = fuente("Regular", 18)
+    d.text((ANCHO - MARGEN - d.textlength(act, font=f_act), ALTO - 26), act, font=f_act, fill=GRIS)
 
     return img
 
@@ -375,6 +539,7 @@ def main():
     if "--demo" in sys.argv:
         clima = clima_demo(ahora)
         aire = aire_demo(ahora)
+        notas, error_notas = (notas_demo(ahora), None) if "--sin-notas" not in sys.argv else (None, None)
     else:
         try:
             clima = obtener_clima()
@@ -386,10 +551,11 @@ def main():
         except Exception as e:
             print("No se pudo obtener la calidad del aire:", e, file=sys.stderr)
             aire = None
-    img = dibujar(clima, ahora, aire)
+        notas, error_notas = leer_notas(ahora)
+    img = dibujar(clima, ahora, aire, notas, error_notas)
     os.makedirs(os.path.dirname(SALIDA), exist_ok=True)
     img.save(SALIDA, optimize=True)
-    print("Imagen generada:", SALIDA)
+    print("Imagen generada.")  # sin el nombre: es el link secreto
 
 
 if __name__ == "__main__":

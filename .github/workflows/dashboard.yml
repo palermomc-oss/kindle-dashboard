@@ -43,6 +43,10 @@ jobs:
           REMITENTES: ${{ secrets.REMITENTES }}         # solo se aceptan correos de estas direcciones
         run: python generate.py
 
+      # Copia pública sin anotaciones (solo clima y aire), por si algún aparato usa el link viejo
+      - name: Generar imagen pública sin anotaciones
+        run: python generate.py
+
       - uses: actions/configure-pages@v5
 
       - uses: actions/upload-pages-artifact@v3

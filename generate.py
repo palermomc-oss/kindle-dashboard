@@ -147,6 +147,11 @@ def pico_restante(aire, ahora):
 
 
 # ---------------------------------------------------------------- anotaciones (Gmail)
+# Líneas que marcan el comienzo de una firma automática o de un correo citado
+FIRMAS = (r"^(Enviado desde|Enviado con|Sent from|Sent with|Get Outlook|Obtener Outlook|Descargar Outlook|"
+          r"Descarga Outlook|Download Outlook|El .* escribió:|On .* wrote:|De:|From:|-----)")
+
+
 def _texto_plano(msg):
     """Primer bloque de texto plano del correo, sin respuestas citadas ni firmas."""
     cuerpo = ""
@@ -161,8 +166,9 @@ def _texto_plano(msg):
     lineas = []
     for l in cuerpo.splitlines():
         l = l.strip()
-        if l.startswith(">") or l in ("--", "-- ") or re.match(r"^(Enviado desde|Sent from|El .* escribió:|On .* wrote:)", l):
+        if l.startswith(">") or l in ("--", "-- ", "__", "___") or re.match(FIRMAS, l, re.I):
             break
+        l = " ".join(re.sub(r"<?https?://\S+>?", "", l).split())   # sin links
         if l:
             lineas.append(l)
     return " ".join(lineas)

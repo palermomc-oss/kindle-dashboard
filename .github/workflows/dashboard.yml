@@ -35,7 +35,12 @@ jobs:
           sudo apt-get update -qq && sudo apt-get install -y -qq fonts-inter fonts-dejavu-core
           pip install -r requirements.txt
 
-      - name: Generar dashboard.png
+      - name: Generar la imagen
+        env:
+          IMAGEN: ${{ secrets.IMAGEN }}                 # nombre secreto de la imagen
+          GMAIL_USER: ${{ secrets.GMAIL_USER }}         # correo de anotaciones
+          GMAIL_APP_PASSWORD: ${{ secrets.GMAIL_APP_PASSWORD }}
+          REMITENTES: ${{ secrets.REMITENTES }}         # solo se aceptan correos de estas direcciones
         run: python generate.py
 
       - uses: actions/configure-pages@v5
@@ -43,6 +48,7 @@ jobs:
       - uses: actions/upload-pages-artifact@v3
         with:
           path: public
+          retention-days: 1   # la copia descargable desde Actions se borra al día
 
       - id: deploy
         uses: actions/deploy-pages@v4
